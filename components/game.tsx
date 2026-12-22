@@ -8,26 +8,31 @@ import { BALLS, getBall, type BallSkin } from "@/lib/game/balls"
 import { generateLevel, type Level } from "@/lib/game/level"
 import { MAPS, getMap, type MapId, type MapTheme } from "@/lib/game/maps"
 import { saveActions, useSave } from "@/lib/game/save"
-import { createSim, startRun, stepSim, type Input, type Sim } from "@/lib/game/sim"
+import { createSim, scoreOf, step, type Input, type Sim } from "@/lib/game/sim"
+import { ballTexture, softCircleTexture } from "@/lib/game/textures"
 
 const HUD_INTERVAL = 0.1
 
 function Ball({ sim, ball }: { sim: Sim; ball: BallSkin }) {
   const ref = useRef<THREE.Mesh>(null)
+  const textures = useMemo(() => ballTexture(ball.id), [ball])
   useFrame(() => {
     const m = ref.current
     if (!m) return
+    const blink = sim.invuln > 0 && Math.floor(sim.t * 12) % 2 === 0
+    m.visible = !blink
     m.position.set(sim.x, sim.y, -sim.d)
-    m.rotation.x = sim.d / 0.5
+    m.rotation.x = sim.spin
     m.rotation.z = -sim.x / 0.5
   })
   return (
-    <mesh ref={ref}>
-      <sphereGeometry args={[0.5, 32, 32]} />
+    <mesh ref={ref} castShadow>
+      <sphereGeometry args={[0.5, 48, 32]} />
       <meshStandardMaterial
-        color={ball.glow}
-        emissive={ball.trail}
-        emissiveIntensity={ball.emissiveIntensity * 0.4}
+        map={textures.map}
+        emissiveMap={textures.emissive ?? undefined}
+        emissive={textures.emissive ? "#ffffff" : "#000000"}
+        emissiveIntensity={textures.emissive ? ball.emissiveIntensity : 0}
         metalness={ball.metalness}
         roughness={ball.roughness}
       />
@@ -39,9 +44,16 @@ function CameraRig({ sim }: { sim: Sim }) {
   const { camera } = useThree()
   const target = useMemo(() => new THREE.Vector3(), [])
   const look = useMemo(() => new THREE.Vector3(), [])
+  const offset = useMemo(() => new THREE.Vector3(), [])
   useFrame((_, dt) => {
     const k = Math.min(1, dt * 6)
-    target.set(sim.x * 0.4, sim.y + 5, -sim.d + 8.5)
+    const shake = sim.shake
+    offset.set(
+      (Math.random() - 0.5) * shake * 1.6,
+      (Math.random() - 0.5) * shake * 1.2,
+      (Math.random() - 0.5) * shake
+    )
+    target.set(sim.x * 0.4, sim.y + 5, -sim.d + 8.5).add(offset)
     camera.position.lerp(target, k)
     look.set(sim.x * 0.3, 1, -sim.d - 6)
     camera.lookAt(look)
@@ -67,11 +79,11 @@ function Pickups({ level }: { level: Level }) {
 
   useFrame(({ clock }) => {
     const t = clock.elapsedTime
+    const p = level.pickups
     const cm = coinRef.current
     const gm = gemRef.current
     if (cm) {
       coins.forEach((i, k) => {
-        const p = level.pickups
         if (p.taken[i]) {
           dummy.position.set(0, -999, 0)
           dummy.scale.setScalar(0)
@@ -87,7 +99,6 @@ function Pickups({ level }: { level: Level }) {
     }
     if (gm) {
       gems.forEach((i, k) => {
-        const p = level.pickups
         if (p.taken[i]) {
           dummy.position.set(0, -999, 0)
           dummy.scale.setScalar(0)
@@ -122,6 +133,40 @@ function Pickups({ level }: { level: Level }) {
   )
 }
 
+function BoostTrail({ sim, map }: { sim: Sim; map: MapTheme }) {
+  const ref = useRef<THREE.Points>(null)
+  const COUNT = 90
+  const geo = useMemo(() => {
+    const g = new THREE.BufferGeometry()
+    g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(COUNT * 3).fill(-999), 3))
+    return g
+  }, [])
+  const sprite = useMemo(() => softCircleTexture(), [])
+  const cursor = useRef(0)
+  useFrame((_, dt) => {
+    const pos = geo.attributes.position as THREE.BufferAttribute
+    const arr = pos.array as Float32Array
+    for (let i = 0; i < COUNT; i++) {
+      arr[i * 3 + 1] -= dt * 0.6
+    }
+    if (sim.boost > 0) {
+      for (let n = 0; n < 3; n++) {
+        const i = cursor.current
+        cursor.current = (cursor.current + 1) % COUNT
+        arr[i * 3] = sim.x + (Math.random() - 0.5) * 0.5
+        arr[i * 3 + 1] = sim.y + (Math.random() - 0.5) * 0.5
+        arr[i * 3 + 2] = -sim.d + 0.6 + Math.random() * 0.4
+      }
+    }
+    pos.needsUpdate = true
+  })
+  return (
+    <points ref={ref} geometry={geo} frustumCulled={false}>
+      <pointsMaterial size={0.35} map={sprite} color={map.track.edge} transparent depthWrite={false} opacity={0.8} />
+    </points>
+  )
+}
+
 function Scene({
   level,
   map,
@@ -139,9 +184,8 @@ function Scene({
 }) {
   const hudTimer = useRef(0)
   useFrame((_, dt) => {
-    const clamped = Math.min(dt, 1 / 20)
-    stepSim(sim, level, input.current ?? { steer: 0, jumpQueued: false, keys: { left: false, right: false } }, map, clamped)
-    hudTimer.current += clamped
+    step(sim, level, map, input.current ?? { steer: 0, jumpQueued: false, keys: { left: false, right: false } }, dt)
+    hudTimer.current += dt
     if (hudTimer.current >= HUD_INTERVAL) {
       hudTimer.current = 0
       onHud(sim)
@@ -156,6 +200,7 @@ function Scene({
       <ambientLight intensity={map.ambient} />
       <Track level={level} map={map} sim={sim} />
       <Pickups level={level} />
+      <BoostTrail sim={sim} map={map} />
       <Ball sim={sim} ball={ball} />
       <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -19, -level.length / 2]}>
         <planeGeometry args={[700, level.length + 400]} />
@@ -178,7 +223,19 @@ interface Hud {
   gems: number
   score: number
   lives: number
-  phase: Sim["phase"]
+  status: Sim["status"]
+  invuln: number
+}
+
+const INITIAL_HUD: Hud = {
+  distance: 0,
+  speed: 0,
+  coins: 0,
+  gems: 0,
+  score: 0,
+  lives: 3,
+  status: "running",
+  invuln: 0,
 }
 
 export default function Game() {
@@ -191,21 +248,14 @@ export default function Game() {
   const sim = useMemo(() => createSim(map), [map])
   const ball = getBall(save.equipped)
   const input = useRef<Input>({ steer: 0, jumpQueued: false, keys: { left: false, right: false } })
-  const [hud, setHud] = useState<Hud>({
-    distance: 0,
-    speed: 0,
-    coins: 0,
-    gems: 0,
-    score: 0,
-    lives: 3,
-    phase: "ready",
-  })
+  const [hud, setHud] = useState<Hud>(INITIAL_HUD)
 
   const onHud = useCallback((s: Sim) => {
+    const score = scoreOf(s)
     setHud((h) =>
-      h.distance === s.d && h.speed === s.speed && h.coins === s.coins && h.gems === s.gems && h.score === s.score && h.lives === s.lives && h.phase === s.phase
+      h.distance === s.d && h.speed === s.speed && h.coins === s.coins && h.gems === s.gems && h.score === score && h.lives === s.lives && h.status === s.status
         ? h
-        : { distance: s.d, speed: s.speed, coins: s.coins, gems: s.gems, score: s.score, lives: s.lives, phase: s.phase }
+        : { distance: s.d, speed: s.speed, coins: s.coins, gems: s.gems, score, lives: s.lives, status: s.status, invuln: s.invuln }
     )
   }, [])
 
@@ -232,17 +282,17 @@ export default function Game() {
     setMapId(id)
     setRunSeed((n) => n + 1)
     setScreen("game")
-    setHud({ distance: 0, speed: 0, coins: 0, gems: 0, score: 0, lives: 3, phase: "ready" })
+    setHud(INITIAL_HUD)
   }
 
   const finishedRef = useRef(false)
   useEffect(() => {
-    if (hud.phase === "finished" && !finishedRef.current) {
+    if (hud.status !== "running" && !finishedRef.current) {
       finishedRef.current = true
-      saveActions.finishRun(mapId, hud.score, hud.coins, true)
+      saveActions.finishRun(mapId, hud.score, hud.coins, hud.status === "won")
     }
-    if (hud.phase !== "finished") finishedRef.current = false
-  }, [hud.phase, hud.score, hud.coins, mapId])
+    if (hud.status === "running") finishedRef.current = false
+  }, [hud.status, hud.score, hud.coins, mapId])
 
   const touch = (side: "left" | "right", on: boolean) => {
     input.current.keys[side] = on
@@ -253,6 +303,7 @@ export default function Game() {
   }
 
   const pct = Math.min(100, (hud.distance / level.length) * 100)
+  const over = hud.status !== "running"
 
   if (screen === "home" || screen === "shop") {
     return (
@@ -272,7 +323,10 @@ export default function Game() {
                       {m.name}
                     </span>
                     <span className="map-card-tag">{m.tagline}</span>
-                    <span className="map-card-best">Best {save.best[m.id] ?? 0}</span>
+                    <span className="map-card-best">
+                      Best {save.best[m.id] ?? 0}
+                      {save.completed[m.id] ? " · Completed" : ""}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -361,7 +415,7 @@ export default function Game() {
         />
       </div>
 
-      {hud.phase === "finished" && (
+      {over && (
         <button
           className="overlay"
           onClick={() => {
@@ -369,9 +423,9 @@ export default function Game() {
           }}
           style={{ color: map.track.edge }}
         >
-          <span className="overlay-title">Run complete!</span>
+          <span className="overlay-title">{hud.status === "won" ? "Run complete!" : "Run over"}</span>
           <span className="overlay-sub">
-            Score {Math.round(hud.score)} · {hud.coins} coins banked
+            Score {Math.round(hud.score)} · {hud.coins} coins · {hud.gems} gems banked
           </span>
           <span className="overlay-sub">Tap to return home</span>
         </button>

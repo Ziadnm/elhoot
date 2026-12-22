@@ -3,36 +3,34 @@ import {
   BARRIER_H,
   BARRIER_W,
   BOULDER_R,
-  CRUMBLE_DELAY,
-  CRUMBLE_COLS,
-  CRUMBLE_ROW,
   HALF_W,
+  HAMMER_ARM,
+  HAMMER_PIVOT_Y,
   LASER_Y,
+  PENDULUM_ARM,
+  PENDULUM_PIVOT_Y,
   SPIKE_R,
   SPIKE_Y,
+  START_D,
+  TILE,
   barrierLift,
   boulderD,
+  bridgeX,
   groundAt,
   hammerAngle,
   laserOn,
   pendulumAngle,
-  bridgeX,
-  type Bridge,
   type GroundHit,
   type Level,
 } from "./level"
+import type { MapTheme } from "./maps"
 
-export const BASE_ACCEL = 0.9
-export const JUMP_V = 8.2
-export const GRAVITY = 22
-export const BOOST_SPEED_BONUS = 12
-export const BOOST_TIME = 1.6
-export const STEER_SPEED = 8.5
-export const AIR_STEER = 5.5
-export const RESPAWN_DELAY = 1.1
-export const START_LIVES = 3
-
-export type Phase = "ready" | "running" | "falling" | "dead" | "finished"
+export const MAX_LIVES = 3
+const GRAVITY = 26
+const JUMP_V = 9
+const STEER = 9.5
+const BOOST_TIME = 1.6
+const BOOST_EXTRA = 12
 
 export interface Input {
   steer: number
@@ -45,280 +43,275 @@ export interface Sim {
   d: number
   x: number
   y: number
+  vx: number
   vy: number
   speed: number
-  phase: Phase
-  deadTimer: number
+  grounded: boolean
+  groundY: number | null
   lives: number
+  invuln: number
+  boost: number
   coins: number
   gems: number
-  score: number
-  boostTimer: number
-  respawnD: number
-  jumpQueued: boolean
-  keys: { left: boolean; right: boolean }
-  prevGrounded: boolean
-  coyote: number
-  jumpBuffer: number
+  status: "running" | "dead" | "won"
+  shake: number
+  safeD: number
+  hits: number
+  pickupsTaken: number
+  boosts: number
+  jumps: number
+  spin: number
 }
 
-export function createSim(map: { baseSpeed: number }): Sim {
+export function createSim(map: MapTheme): Sim {
   return {
     t: 0,
-    d: 4,
+    d: START_D,
     x: 0,
     y: BALL_R,
+    vx: 0,
     vy: 0,
-    speed: map.baseSpeed,
-    phase: "ready",
-    deadTimer: 0,
-    lives: START_LIVES,
+    speed: map.baseSpeed * 0.6,
+    grounded: true,
+    groundY: 0,
+    lives: MAX_LIVES,
+    invuln: 1,
+    boost: 0,
     coins: 0,
     gems: 0,
-    score: 0,
-    boostTimer: 0,
-    respawnD: 4,
-    jumpQueued: false,
-    keys: { left: false, right: false },
-    prevGrounded: true,
-    coyote: 0,
-    jumpBuffer: 0,
+    status: "running",
+    shake: 0,
+    safeD: START_D,
+    hits: 0,
+    pickupsTaken: 0,
+    boosts: 0,
+    jumps: 0,
+    spin: 0,
   }
 }
 
-export function startRun(sim: Sim, map: { baseSpeed: number }) {
-  sim.t = 0
-  sim.d = 4
-  sim.x = 0
-  sim.y = BALL_R
-  sim.vy = 0
-  sim.speed = map.baseSpeed
-  sim.phase = "running"
-  sim.deadTimer = 0
-  sim.lives = START_LIVES
-  sim.coins = 0
-  sim.gems = 0
-  sim.score = 0
-  sim.boostTimer = 0
-  sim.respawnD = 4
-  sim.jumpQueued = false
+export function scoreOf(s: Sim) {
+  return Math.floor(s.d * 1) + s.coins * 10 + s.gems * 50
 }
 
-const groundHit: GroundHit = { y: 0, kind: "main" }
+const hit: GroundHit = { y: 0, kind: "main" }
+const hit2: GroundHit = { y: 0, kind: "main" }
 
-function hazardHit(sim: Sim, level: Level): boolean {
-  const { t } = sim
+function damage(s: Sim, knockX: number) {
+  if (s.invuln > 0 || s.status !== "running") return
+  s.lives -= 1
+  s.hits += 1
+  s.invuln = 1.6
+  s.speed *= 0.55
+  s.vx = knockX
+  s.vy = Math.max(s.vy, 4)
+  s.grounded = false
+  s.shake = 0.5
+  if (s.lives <= 0) s.status = "dead"
+}
+
+function respawn(s: Sim, level: Level, map: MapTheme) {
+  s.lives -= 1
+  s.hits += 1
+  s.shake = 0.6
+  if (s.lives <= 0) {
+    s.status = "dead"
+    return
+  }
+  for (const z of level.crumbles) {
+    for (let i = 0; i < z.state.length; i++) if (z.state[i] > 0) z.state[i] = 0
+  }
+  s.d = s.safeD
+  s.x = 0
+  s.y = BALL_R + 2
+  s.vx = 0
+  s.vy = 0
+  s.speed = map.baseSpeed * 0.8
+  s.invuln = 2
+}
+
+export function step(s: Sim, level: Level, map: MapTheme, input: Input, rawDt: number) {
+  if (s.status !== "running") return
+  const dt = Math.min(rawDt, 1 / 30)
+  const prevT = s.t
+  s.t += dt
+  const t = s.t
+  s.invuln = Math.max(0, s.invuln - dt)
+  s.shake = Math.max(0, s.shake - dt)
+  s.boost = Math.max(0, s.boost - dt)
+
+  const progress = Math.min(1, s.d / level.length)
+  const target = map.baseSpeed + (map.maxSpeed - map.baseSpeed) * progress * 0.85 + (s.boost > 0 ? BOOST_EXTRA : 0)
+  s.speed += (target - s.speed) * Math.min(1, dt * (s.speed < target ? 1.4 : 0.8))
+
+  const steer = Math.max(-1, Math.min(1, input.steer + (input.keys.right ? 1 : 0) - (input.keys.left ? 1 : 0)))
+  const control = s.grounded ? 10 : 5
+  s.vx += (steer * STEER - s.vx) * Math.min(1, dt * control)
+
+  if (input.jumpQueued) {
+    input.jumpQueued = false
+    if (s.grounded) {
+      s.vy = JUMP_V
+      s.grounded = false
+      s.jumps += 1
+    }
+  }
+
+  const prevD = s.d
+  s.d += s.speed * dt
+  s.x += s.vx * dt
+  s.spin += (s.speed * dt) / BALL_R
+
+  // carry along moving bridges
+  if (s.grounded) {
+    const g = groundAt(level, s.x, prevD, prevT, hit2)
+    if (g && g.kind === "bridge" && g.ref !== undefined) {
+      const b = level.bridges[g.ref]
+      s.x += bridgeX(b, t) - bridgeX(b, prevT)
+    }
+    if (g && g.kind === "ramp") {
+      const r = level.ramps.find((rr) => prevD >= rr.d0 && prevD < rr.d0 + rr.len)
+      if (r && s.d >= r.d0 + r.len) {
+        s.speed = Math.max(s.speed, map.baseSpeed)
+        s.vy = 7.5 + s.speed * 0.06
+        s.grounded = false
+      }
+    }
+  }
+
+  // side rails on the main track
+  const tile = Math.floor(s.d / TILE)
+  const onMain = tile < 0 || (tile < level.tileCount && level.solid[tile] === 1)
+  if (onMain && s.y < 3) {
+    const lim = HALF_W - BALL_R - 0.05
+    if (s.x > lim) {
+      s.x = lim
+      s.vx = Math.min(0, s.vx) * -0.3
+    } else if (s.x < -lim) {
+      s.x = -lim
+      s.vx = Math.max(0, s.vx) * -0.3
+    }
+  }
+
+  s.vy -= GRAVITY * dt
+  s.y += s.vy * dt
+
+  const g = groundAt(level, s.x, s.d, t, hit)
+  s.groundY = g ? g.y : null
+  if (g) {
+    const bottom = s.y - BALL_R
+    if (bottom <= g.y + 0.02 && bottom > g.y - 0.7 && s.vy <= 0.5) {
+      s.y = g.y + BALL_R
+      if (s.vy < -6) s.shake = Math.max(s.shake, 0.12)
+      s.vy = 0
+      s.grounded = true
+      if (g.kind === "crumble" && g.ref !== undefined) {
+        const zone = level.crumbles[Math.floor(g.ref / 100000)]
+        const idx = g.ref % 100000
+        if (zone.state[idx] === 0) zone.state[idx] = 0.0001
+      }
+      if (g.kind === "main" && onMain) s.safeD = Math.max(START_D, Math.floor(s.d / TILE) * TILE - TILE)
+    } else if (bottom > g.y + 0.02) {
+      s.grounded = false
+    } else {
+      s.grounded = false
+    }
+  } else {
+    s.grounded = false
+  }
+
+  for (const z of level.crumbles) {
+    if (z.d1 < s.d - 30 || z.d0 > s.d + 40) continue
+    for (let i = 0; i < z.state.length; i++) if (z.state[i] > 0 && z.state[i] < 4) z.state[i] += dt
+  }
+
+  if (s.y < -7) {
+    respawn(s, level, map)
+    return
+  }
+
+  collideHazards(s, level, t)
+  collectPickups(s, level)
+
+  for (const b of level.boosters) {
+    if (Math.abs(b.d - s.d) < 1.6 && Math.abs(b.x - s.x) < 1.2 && s.grounded && s.boost < BOOST_TIME - 0.3) {
+      s.boost = BOOST_TIME
+      s.boosts += 1
+    }
+  }
+
+  if (s.d >= level.length) s.status = "won"
+}
+
+function collideHazards(s: Sim, level: Level, t: number) {
+  const { x, y, d } = s
+  const near = (hd: number, r = 4) => Math.abs(hd - d) < r
 
   for (const h of level.hammers) {
-    if (Math.abs(sim.d - h.d) > 1.2) continue
+    if (!near(h.d)) continue
     const a = hammerAngle(h, t)
-    if (Math.abs(a) < 0.28) return true
+    const hx = Math.sin(a) * HAMMER_ARM
+    const hy = HAMMER_PIVOT_Y - Math.cos(a) * HAMMER_ARM
+    const dx = x - hx
+    const dy = y - hy
+    const dz = d - h.d
+    if (dx * dx + dy * dy + dz * dz < (0.95 + BALL_R) ** 2) damage(s, Math.sign(dx || 1) * 10)
   }
 
   for (const p of level.pendulums) {
-    if (Math.abs(sim.d - p.d) > 0.9) continue
+    if (!near(p.d, 6)) continue
     const a = pendulumAngle(p, t)
-    const bx = p.x + Math.sin(a) * 5.2
-    const by = 6.2 - Math.cos(a) * 5.2
-    if (by < 1.4 && Math.abs(sim.x - bx) < 1.0) return true
+    const bz = p.d + Math.sin(a) * PENDULUM_ARM
+    const by = PENDULUM_PIVOT_Y - Math.cos(a) * PENDULUM_ARM
+    if (Math.abs(x - p.x) < 1.6 + BALL_R * 0.6 && Math.abs(y - by) < 0.8 + BALL_R && Math.abs(d - bz) < 0.35 + BALL_R)
+      damage(s, Math.sign(x - p.x || 1) * 9)
   }
 
-  for (const s of level.spikes) {
-    if (Math.abs(sim.d - s.d) > SPIKE_R + BALL_R) continue
-    const angle = t * s.spin
-    if (Math.abs(s.x0) < 0.01 && Math.abs(s.x1 - HALF_W) < 0.01) return true
-    if (sim.y < SPIKE_Y + SPIKE_R) {
-      if (sim.x > s.x0 - BALL_R && sim.x < s.x1 + BALL_R) {
-        const snap = Math.floor(angle * 2) / 2
-        if (Math.abs(angle - snap) < 0.35) return true
-      }
-    }
+  for (const sp of level.spikes) {
+    if (!near(sp.d)) continue
+    if (x + BALL_R * 0.6 < sp.x0 || x - BALL_R * 0.6 > sp.x1) continue
+    const dy = y - SPIKE_Y
+    const dz = d - sp.d
+    if (dy * dy + dz * dz < (SPIKE_R + 0.35 + BALL_R) ** 2) damage(s, (sp.x0 + sp.x1 < 0 ? 1 : -1) * 6)
   }
 
   for (const b of level.boulders) {
     const bd = boulderD(b, t)
-    if (Math.abs(bd - sim.d) > BOULDER_R + BALL_R) continue
-    if (Math.abs(sim.x - b.x) < BOULDER_R + BALL_R * 0.7 && sim.y < BOULDER_R + 0.4) return true
+    if (!near(bd)) continue
+    const dx = x - b.x
+    const dy = y - BOULDER_R
+    const dz = d - bd
+    if (dx * dx + dy * dy + dz * dz < (BOULDER_R + BALL_R) ** 2) damage(s, Math.sign(dx || 1) * 9)
   }
 
-  for (const bar of level.barriers) {
-    if (Math.abs(sim.d - bar.d) > BARRIER_W / 2 + BALL_R * 0.5) continue
-    if (barrierLift(bar, t) < 0.55 && Math.abs(sim.x - bar.x) < BARRIER_W / 2 + BALL_R * 0.6 && sim.y < BARRIER_H) {
-      return true
-    }
+  for (const b of level.barriers) {
+    if (!near(b.d)) continue
+    const top = barrierLift(b, t) * BARRIER_H
+    if (top < 0.25) continue
+    if (Math.abs(x - b.x) < BARRIER_W / 2 + BALL_R * 0.7 && Math.abs(d - b.d) < 0.3 + BALL_R && y - BALL_R < top - 0.05)
+      damage(s, Math.sign(x - b.x || 1) * 8)
   }
 
   for (const l of level.lasers) {
-    if (Math.abs(sim.d - l.d) > BALL_R) continue
-    if (laserOn(l, t) && sim.y < LASER_Y + BALL_R) return true
+    if (!near(l.d)) continue
+    if (laserOn(l, t) && Math.abs(d - l.d) < BALL_R && y - BALL_R < LASER_Y + 0.08 && Math.abs(x) < HALF_W + 0.5) damage(s, 0)
   }
-
-  return false
 }
 
-function collectPickups(sim: Sim, level: Level) {
+function collectPickups(s: Sim, level: Level) {
   const p = level.pickups
+  const r2 = (BALL_R + 0.7) ** 2
   for (let i = 0; i < p.count; i++) {
     if (p.taken[i]) continue
-    if (Math.abs(p.d[i] - sim.d) > 1.2) continue
-    if (Math.abs(p.x[i] - sim.x) > 1.0) continue
-    if (Math.abs(p.y[i] - sim.y) > 1.4) continue
-    p.taken[i] = 1
-    if (p.gem[i]) {
-      sim.gems += 1
-      sim.coins += 25
-    } else {
-      sim.coins += 1
-    }
-    sim.score += p.gem[i] ? 250 : 10
-  }
-}
-
-export function stepSim(sim: Sim, level: Level, input: Input, map: { maxSpeed: number }, dt: number) {
-  sim.t += dt
-
-  if (sim.phase === "ready") {
-    sim.phase = "running"
-  }
-
-  if (sim.phase === "finished") return
-
-  if (sim.phase === "dead") {
-    sim.deadTimer += dt
-    if (sim.deadTimer >= RESPAWN_DELAY) {
-      if (sim.lives <= 0) {
-        sim.phase = "finished"
-        return
-      }
-      sim.d = sim.respawnD
-      sim.x = 0
-      sim.y = BALL_R + 0.5
-      sim.vy = 0
-      sim.speed = map.maxSpeed * 0.55
-      sim.boostTimer = 0
-      sim.phase = "running"
-    }
-    return
-  }
-
-  const targetSteer = (input.keys.right ? 1 : 0) - (input.keys.left ? 1 : 0) + input.steer
-  const steer = Math.max(-1, Math.min(1, targetSteer))
-
-  const hit = groundAt(level, sim.x, sim.d, sim.t, groundHit)
-  const grounded = hit !== null && sim.y <= hit.y + 0.08 && sim.vy <= 0.01
-
-  const steerRate = grounded ? STEER_SPEED : AIR_STEER
-  sim.x += steer * steerRate * dt
-  sim.x = Math.max(-HALF_W + BALL_R, Math.min(HALF_W - BALL_R, sim.x))
-
-  const accel = sim.boostTimer > 0 ? BOOST_SPEED_BONUS / BOOST_TIME : BASE_ACCEL
-  sim.speed = Math.min(sim.speed + accel * dt, sim.boostTimer > 0 ? map.maxSpeed + BOOST_SPEED_BONUS : map.maxSpeed)
-
-  const wasGrounded = grounded
-  if (grounded) sim.coyote = 0.12
-  else sim.coyote = Math.max(0, sim.coyote - dt)
-
-  if (input.jumpQueued) sim.jumpBuffer = 0.15
-  else sim.jumpBuffer = Math.max(0, sim.jumpBuffer - dt)
-
-  if (sim.jumpBuffer > 0 && sim.coyote > 0) {
-    sim.vy = JUMP_V
-    sim.jumpBuffer = 0
-    sim.coyote = 0
-    if (hit !== null && hit.kind === "crumble" && hit.ref !== undefined) {
-      const zoneIdx = Math.floor(hit.ref / 100000)
-      const zone = level.crumbles[zoneIdx]
-      if (zone) sim.respawnD = Math.max(4, zone.d0 - 4)
-    } else {
-      sim.respawnD = Math.max(4, Math.floor((sim.d - 6) / 4) * 4)
+    const dz = p.d[i] - s.d
+    if (dz > 2 || dz < -2) continue
+    const dx = p.x[i] - s.x
+    const dy = p.y[i] - s.y
+    if (dx * dx + dy * dy + dz * dz < r2) {
+      p.taken[i] = 1
+      s.pickupsTaken += 1
+      if (p.gem[i]) s.gems += 1
+      else s.coins += 1
     }
   }
-
-  if (sim.boostTimer > 0) sim.boostTimer = Math.max(0, sim.boostTimer - dt)
-
-  sim.d += sim.speed * dt
-
-  const hitAfter = groundAt(level, sim.x, sim.d, sim.t, groundHit)
-  if (hitAfter === null) {
-    sim.vy -= GRAVITY * dt
-    sim.y += sim.vy * dt
-  } else {
-    if (sim.y > hitAfter.y + 0.02 || sim.vy > 0) {
-      sim.vy -= GRAVITY * dt
-      sim.y += sim.vy * dt
-      if (sim.y <= hitAfter.y && sim.vy <= 0) {
-        sim.y = hitAfter.y
-        sim.vy = 0
-      }
-    } else {
-      sim.y = hitAfter.y
-      sim.vy = 0
-    }
-  }
-  sim.prevGrounded = wasGrounded
-
-  if (sim.y < -30) {
-    sim.lives -= 1
-    sim.phase = "dead"
-    sim.deadTimer = 0
-    return
-  }
-
-  if (hazardHit(sim, level)) {
-    sim.lives -= 1
-    sim.phase = "dead"
-    sim.deadTimer = 0
-    return
-  }
-
-  for (const z of level.crumbles) {
-    if (sim.d >= z.d0 - 0.3 && sim.d <= z.d1) {
-      const row = Math.floor((sim.d - z.d0) / CRUMBLE_ROW)
-      for (let c = 0; c < CRUMBLE_COLS; c++) {
-        const i = row * CRUMBLE_COLS + c
-        if (z.state[i] === 0) z.state[i] = CRUMBLE_DELAY
-      }
-    }
-  }
-
-  for (const b of level.boosters) {
-    if (Math.abs(sim.d - b.d) < 1.2 && Math.abs(sim.x - b.x) < 1.3) {
-      sim.boostTimer = BOOST_TIME
-    }
-  }
-
-  collectPickups(sim, level)
-
-  if (sim.d >= level.length) {
-    sim.phase = "finished"
-    sim.score += 500
-    return
-  }
-}
-
-export function crumbleTick(level: Level, dt: number) {
-  for (const z of level.crumbles) {
-    let allGone = true
-    for (let i = 0; i < z.state.length; i++) {
-      const s = z.state[i]
-      if (s < 0) continue
-      if (s > 0) {
-        z.state[i] = s + dt
-        if (z.state[i] > CRUMBLE_DELAY + 3) z.state[i] = -2
-        else allGone = false
-      } else {
-        allGone = false
-      }
-    }
-    if (allGone) {
-      for (let i = 0; i < z.state.length; i++) if (z.state[i] === 0) allGone = false
-    }
-  }
-}
-
-export function onBridge(level: Level, x: number, d: number, t: number): Bridge | null {
-  for (const b of level.bridges) {
-    if (d >= b.d0 && d < b.d1 && Math.abs(x - bridgeX(b, t)) < b.width / 2) return b
-  }
-  return null
 }
